@@ -2752,6 +2752,87 @@ static void testWebViewLoadAlternateHTMLFromPageWithCSP(WebViewTest* test, gcons
     g_assert_no_error(error.get());
 }
 
+struct DOMParserMicrotaskTestData {
+    WebViewTest* test;
+    GUniquePtr<char> result;
+    guint timeoutID { 0 };
+};
+
+#if ENABLE(2022_GLIB_API)
+static void domParserMicrotaskMessageReceived(WebKitUserContentManager*, JSCValue* result, DOMParserMicrotaskTestData* data)
+#else
+static void domParserMicrotaskMessageReceived(WebKitUserContentManager*, WebKitJavascriptResult* result, DOMParserMicrotaskTestData* data)
+#endif
+{
+    data->result.reset(WebViewTest::javascriptResultToCString(result));
+    if (data->timeoutID) {
+        g_source_remove(data->timeoutID);
+        data->timeoutID = 0;
+    }
+    g_main_loop_quit(data->test->m_mainLoop);
+}
+
+static gboolean domParserMicrotaskTimeout(gpointer userData)
+{
+    auto* data = static_cast<DOMParserMicrotaskTestData*>(userData);
+    data->timeoutID = 0;
+    g_main_loop_quit(data->test->m_mainLoop);
+    return G_SOURCE_REMOVE;
+}
+
+static void testWebViewDOMParserMicrotasks(WebViewTest* test, gconstpointer)
+{
+    static const char html[] =
+        "<!DOCTYPE html><html><body><script>"
+        "let events = [];"
+        "document.addEventListener('DOMContentLoaded', () => events.push('DOMContentLoaded'));"
+        "window.addEventListener('load', () => {"
+        "    events.push('load');"
+        "    setTimeout(() => {"
+        "        function check(contentType, markup) {"
+        "            return new Promise((resolve) => {"
+        "                let order = [];"
+        "                Promise.resolve().then(() => order.push('microtask'));"
+        "                order.push('before');"
+        "                new DOMParser().parseFromString(markup, contentType);"
+        "                order.push('after');"
+        "                Promise.resolve().then(() => resolve(order.join(',')));"
+        "            });"
+        "        }"
+        "        Promise.all(["
+        "            check('text/html', '<body><gl-emoji>x</gl-emoji></body>'),"
+        "            check('text/xml', '<root><gl-emoji>x</gl-emoji></root>')"
+        "        ]).then(([htmlOrder, xmlOrder]) => {"
+        "            window.webkit.messageHandlers.domParserMicrotasks.postMessage(JSON.stringify({ html: htmlOrder, xml: xmlOrder, events: events.join(',') }));"
+        "        });"
+        "    }, 0);"
+        "});"
+        "</script></body></html>";
+
+    DOMParserMicrotaskTestData data { test, nullptr };
+
+#if ENABLE(2022_GLIB_API)
+    webkit_user_content_manager_register_script_message_handler(test->m_userContentManager.get(), "domParserMicrotasks", nullptr);
+#else
+    webkit_user_content_manager_register_script_message_handler(test->m_userContentManager.get(), "domParserMicrotasks");
+#endif
+    g_signal_connect(test->m_userContentManager.get(), "script-message-received::domParserMicrotasks", G_CALLBACK(domParserMicrotaskMessageReceived), &data);
+
+    data.timeoutID = g_timeout_add_seconds(10, domParserMicrotaskTimeout, &data);
+    test->loadHtml(html, nullptr);
+    g_main_loop_run(test->m_mainLoop);
+
+    g_signal_handlers_disconnect_by_func(test->m_userContentManager.get(), reinterpret_cast<void*>(domParserMicrotaskMessageReceived), &data);
+#if ENABLE(2022_GLIB_API)
+    webkit_user_content_manager_unregister_script_message_handler(test->m_userContentManager.get(), "domParserMicrotasks", nullptr);
+#else
+    webkit_user_content_manager_unregister_script_message_handler(test->m_userContentManager.get(), "domParserMicrotasks");
+#endif
+
+    g_assert_nonnull(data.result.get());
+    g_assert_cmpstr(data.result.get(), ==, "{\"html\":\"before,after,microtask\",\"xml\":\"before,after,microtask\",\"events\":\"DOMContentLoaded,load\"}");
+}
+
 static void serverCallback(SoupServer* server, SoupServerMessage* message, const char* path, GHashTable*, gpointer)
 {
     if (soup_server_message_get_method(message) != SOUP_METHOD_GET) {
@@ -2808,6 +2889,7 @@ void beforeAll()
     WebViewTest::add("WebKitWebView", "zoom-level", testWebViewZoomLevel);
     WebViewTest::add("WebKitWebView", "magnification", testWebViewMagnification);
     WebViewTest::add("WebKitWebView", "run-javascript", testWebViewRunJavaScript);
+    WebViewTest::add("WebKitWebView", "domparser-microtasks", testWebViewDOMParserMicrotasks);
     WebViewTest::add("WebKitWebView", "run-async-js-functions", testWebViewRunAsyncFunctions);
 #if ENABLE(FULLSCREEN_API)
     FullScreenClientTest::add("WebKitWebView", "fullscreen", testWebViewFullScreen);

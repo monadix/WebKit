@@ -4200,6 +4200,7 @@ bool Document::isFullyActiveAndHasUserAttention() const
 
 void Document::detachParser()
 {
+    cancelPendingDOMContentLoadedTask();
     if (RefPtr parser = std::exchange(m_parser, nullptr))
         parser->detach();
 }
@@ -4234,6 +4235,8 @@ void Document::implicitOpen()
 
     setParsing(true);
     setReadyState(ReadyState::Loading);
+    m_domContentLoadedEventFired = false;
+    m_completeAfterDOMContentLoaded = false;
 }
 
 RefPtr<FontLoadRequest> Document::fontLoadRequest(const String& url, bool isSVG, bool isInitiatingElementInUserAgentShadowTree, const CSS::URLModifiers& modifiers)
@@ -4330,6 +4333,12 @@ void Document::explicitClose()
         // Because we have no frame, we don't know if all loading has completed,
         // so we just call implicitClose() immediately. FIXME: This might fire
         // the load event prematurely <http://bugs.webkit.org/show_bug.cgi?id=14568>.
+        // When DOMContentLoaded has been queued, complete the document from that task
+        // so that the event is dispatched before readyState becomes Complete.
+        if (m_domContentLoadedTaskScheduled) {
+            m_completeAfterDOMContentLoaded = true;
+            return;
+        }
         setReadyState(ReadyState::Complete);
         implicitClose();
         return;
@@ -8594,20 +8603,25 @@ void Document::flushPendingCompressionDictionaryLoads()
         eventLoop().queueTask(TaskSource::Networking, WTF::move(load));
 }
 
-void Document::finishedParsing()
+void Document::cancelPendingDOMContentLoadedTask()
 {
-    ASSERT(!scriptableDocumentParser() || !m_parser->isParsing());
-    ASSERT(!scriptableDocumentParser() || m_readyState != ReadyState::Loading);
-    setParsing(false);
+    if (!m_domContentLoadedTaskScheduled)
+        return;
+
+    m_domContentLoadedTaskScheduled = false;
+    ++m_domContentLoadedTaskGeneration;
+    m_completeAfterDOMContentLoaded = false;
+    decrementLoadEventDelayCount();
+}
+
+void Document::domContentLoadedTaskFired(unsigned generation, bool shouldCallFrameLoaderFinishedParsing)
+{
+    if (!m_domContentLoadedTaskScheduled || generation != m_domContentLoadedTaskGeneration)
+        return;
+
+    m_domContentLoadedTaskScheduled = false;
 
     Ref protectedThis { *this };
-
-    // Covers documents that never called processViewport at all, which have therefore not opted in.
-    // Runs before deferred scripts and DOMContentLoaded so script does not observe the change.
-    updateSafeAreaInsetOptIn();
-
-    if (RefPtr scriptRunner = m_scriptRunner.get())
-        scriptRunner->documentFinishedParsing();
 
     if (!m_eventTiming.domContentLoadedEventStart) {
         auto now = MonotonicTime::now();
@@ -8617,13 +8631,8 @@ void Document::finishedParsing()
         WTFEmitSignpost(this, NavigationAndPaintTiming, "domContentLoadedEventBegin");
     }
 
-    // FIXME: Schedule a task to fire DOMContentLoaded event instead. See webkit.org/b/82931
-    RefPtr documentLoader = loader();
-    bool isInMiddleOfInitializingIframe = documentLoader && documentLoader->isInFinishedLoadingOfEmptyDocument();
-    if (!isInMiddleOfInitializingIframe)
-        eventLoop().performMicrotaskCheckpoint(vm());
-
     dispatchEvent(Event::create(eventNames().DOMContentLoadedEvent, Event::CanBubble::Yes, Event::IsCancelable::No));
+    m_domContentLoadedEventFired = true;
 
     if (!m_eventTiming.domContentLoadedEventEnd) {
         auto now = MonotonicTime::now();
@@ -8633,7 +8642,7 @@ void Document::finishedParsing()
         WTFEmitSignpost(this, NavigationAndPaintTiming, "domContentLoadedEventEnd");
     }
 
-    if (RefPtr frame = this->frame()) {
+    if (RefPtr frame = this->frame(); frame && frame->document() == this) {
 #if ENABLE(XSLT)
         applyPendingXSLTransformsNowIfScheduled();
 #endif
@@ -8647,8 +8656,15 @@ void Document::finishedParsing()
         // See https://bugs.webkit.org/show_bug.cgi?id=36864 starting around comment 35.
         updateStyleIfNeeded();
 
-        frame->loader().finishedParsing();
+        // The frame loader skips this for the initial empty document. That state machine can have
+        // advanced by the time this task runs, so remember what it was when parsing finished.
+        if (shouldCallFrameLoaderFinishedParsing)
+            frame->loader().finishedParsing();
         InspectorInstrumentation::domContentLoadedEventFired(*frame);
+    } else if (m_completeAfterDOMContentLoaded) {
+        m_completeAfterDOMContentLoaded = false;
+        setReadyState(ReadyState::Complete);
+        implicitClose();
     }
 
     // Schedule dropping of the DocumentSharedObjectPool. We keep it alive for a while after parsing finishes
@@ -8672,6 +8688,47 @@ void Document::finishedParsing()
     if (auto* appHighlightStorage = appHighlightStorageIfExists())
         appHighlightStorage->restoreUnrestoredAppHighlights();
 #endif
+
+    // This must be the last step so that FrameLoader::checkCompleted() cannot fire load or set
+    // readyState to Complete before DOMContentLoaded has been dispatched.
+    decrementLoadEventDelayCount();
+}
+
+void Document::finishedParsing()
+{
+    ASSERT(!scriptableDocumentParser() || !m_parser->isParsing());
+    ASSERT(!scriptableDocumentParser() || m_readyState != ReadyState::Loading);
+    setParsing(false);
+
+    Ref protectedThis { *this };
+
+    // Covers documents that never called processViewport at all, which have therefore not opted in.
+    // Runs before deferred scripts and DOMContentLoaded so script does not observe the change.
+    updateSafeAreaInsetOptIn();
+
+    if (m_scriptRunner)
+        m_scriptRunner->documentFinishedParsing();
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-end requires DOMContentLoaded to be
+    // fired from a task on the DOM manipulation task source instead of synchronously at the end of
+    // parsing, which would also run a microtask checkpoint in the middle of a synchronous string
+    // parse. See webkit.org/b/82931.
+    if (!m_domContentLoadedTaskScheduled && !m_domContentLoadedEventFired) {
+        m_domContentLoadedTaskScheduled = true;
+        m_completeAfterDOMContentLoaded = false;
+        auto generation = ++m_domContentLoadedTaskGeneration;
+
+        bool shouldCallFrameLoaderFinishedParsing = true;
+        if (RefPtr frame = this->frame(); frame && frame->document() == this)
+            shouldCallFrameLoaderFinishedParsing = !frame->loader().stateMachine().creatingInitialEmptyDocument();
+
+        // Prevent the load event and readyState from advancing before the queued task runs.
+        incrementLoadEventDelayCount();
+        eventLoop().queueTask(TaskSource::DOMManipulation, [weakThis = WeakPtr<Document, WeakPtrImplWithEventTargetData> { *this }, generation, shouldCallFrameLoaderFinishedParsing] {
+            if (RefPtr document = weakThis)
+                document->domContentLoadedTaskFired(generation, shouldCallFrameLoaderFinishedParsing);
+        });
+    }
 }
 
 void Document::clearSharedObjectPool()
@@ -12145,6 +12202,7 @@ const FixedVector<CSSPropertyID>& Document::exposedComputedCSSPropertyIDs()
 void Document::detachFromFrame()
 {
     observeFrame(nullptr);
+    cancelPendingDOMContentLoadedTask();
 }
 
 void Document::willBeDisconnectedFromFrame(Document& parentDocument)

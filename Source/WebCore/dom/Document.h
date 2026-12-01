@@ -2288,6 +2288,8 @@ private:
 
     void createRenderTree();
     void detachParser();
+    void cancelPendingDOMContentLoadedTask();
+    void domContentLoadedTaskFired(unsigned generation, bool shouldCallFrameLoaderFinishedParsing);
 
     // Recomputes the safe area opt-in from the current viewport arguments and, if it changed, pushes
     // the new answer through the quirks and into the already-created bindings.
@@ -2852,6 +2854,7 @@ private:
 
     unsigned m_activeParserCount { 0 };
     unsigned m_styleRecalcCount { 0 };
+    unsigned m_domContentLoadedTaskGeneration { 0 };
 
     enum class PageStatus : uint8_t { None, Shown, Hidden };
     PageStatus m_lastPageStatus { PageStatus::None };
@@ -2955,6 +2958,9 @@ private:
     bool m_userHasInteractedWithMediaElement : 1 { false };
     bool m_hasEverHadSelectionInsideTextFormControl : 1 { false };
     bool m_updateTitleTaskScheduled : 1 { false };
+    bool m_domContentLoadedTaskScheduled : 1 { false };
+    bool m_domContentLoadedEventFired : 1 { false };
+    bool m_completeAfterDOMContentLoaded : 1 { false };
     bool m_shouldPreventEnteringBackForwardCacheForTesting : 1 { false };
     bool m_hasLoadedThirdPartyScript : 1 { false };
     bool m_hasLoadedThirdPartyFrame : 1 { false };
