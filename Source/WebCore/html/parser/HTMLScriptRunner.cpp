@@ -247,7 +247,10 @@ void HTMLScriptRunner::runScript(ScriptElement& scriptElement, const TextPositio
     // every script element, even if it's not ready to execute yet. There's
     // unfortunately no obvious way to tell if prepareScript is going to
     // execute the script before calling it.
-    if (RefPtr document = m_document.get(); document && !isExecutingScript())
+    // Frame-less documents are parsed synchronously from script (DOMParser, parseHTMLUnsafe,
+    // XMLHttpRequest), so a checkpoint here would run the caller's microtasks in the middle of
+    // parsing instead of at a task boundary.
+    if (RefPtr document = m_document.get(); document && document->hasBrowsingContext() && !isExecutingScript())
         protect(document->eventLoop())->performMicrotaskCheckpoint(document->vm());
 
     InsertionPointRecord insertionPointRecord(m_host.inputStream());

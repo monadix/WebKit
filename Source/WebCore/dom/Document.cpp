@@ -8605,12 +8605,15 @@ void Document::flushPendingCompressionDictionaryLoads()
 
 void Document::cancelPendingDOMContentLoadedTask()
 {
+    // Invalidate the task even if it is already running, so that script run by its
+    // DOMContentLoaded event cannot complete or corrupt the parser that replaces this one.
+    ++m_domContentLoadedTaskGeneration;
+    m_completeAfterDOMContentLoaded = false;
+
     if (!m_domContentLoadedTaskScheduled)
         return;
 
     m_domContentLoadedTaskScheduled = false;
-    ++m_domContentLoadedTaskGeneration;
-    m_completeAfterDOMContentLoaded = false;
     decrementLoadEventDelayCount();
 }
 
@@ -8632,7 +8635,12 @@ void Document::domContentLoadedTaskFired(unsigned generation, bool shouldCallFra
     }
 
     dispatchEvent(Event::create(eventNames().DOMContentLoadedEvent, Event::CanBubble::Yes, Event::IsCancelable::No));
-    m_domContentLoadedEventFired = true;
+
+    // Event handlers may have replaced the parser with document.open(), resetting the state
+    // below. Do not let the old task overwrite the new parser's state.
+    bool taskIsCurrent = generation == m_domContentLoadedTaskGeneration;
+    if (taskIsCurrent)
+        m_domContentLoadedEventFired = true;
 
     if (!m_eventTiming.domContentLoadedEventEnd) {
         auto now = MonotonicTime::now();
@@ -8642,7 +8650,7 @@ void Document::domContentLoadedTaskFired(unsigned generation, bool shouldCallFra
         WTFEmitSignpost(this, NavigationAndPaintTiming, "domContentLoadedEventEnd");
     }
 
-    if (RefPtr frame = this->frame(); frame && frame->document() == this) {
+    if (RefPtr frame = this->frame(); taskIsCurrent && frame && frame->document() == this) {
 #if ENABLE(XSLT)
         applyPendingXSLTransformsNowIfScheduled();
 #endif
@@ -8661,7 +8669,7 @@ void Document::domContentLoadedTaskFired(unsigned generation, bool shouldCallFra
         if (shouldCallFrameLoaderFinishedParsing)
             frame->loader().finishedParsing();
         InspectorInstrumentation::domContentLoadedEventFired(*frame);
-    } else if (m_completeAfterDOMContentLoaded) {
+    } else if (taskIsCurrent && m_completeAfterDOMContentLoaded) {
         m_completeAfterDOMContentLoaded = false;
         setReadyState(ReadyState::Complete);
         implicitClose();
@@ -8701,6 +8709,12 @@ void Document::finishedParsing()
     setParsing(false);
 
     Ref protectedThis { *this };
+
+    // XMLHttpRequest::responseXML() checks wellFormed() as soon as parsing returns, before the
+    // deferred end-of-parsing task completes the document, so record it while the parser is
+    // still available.
+    if (RefPtr parser = scriptableDocumentParser())
+        m_wellFormed = parser->wellFormed();
 
     // Covers documents that never called processViewport at all, which have therefore not opted in.
     // Runs before deferred scripts and DOMContentLoaded so script does not observe the change.

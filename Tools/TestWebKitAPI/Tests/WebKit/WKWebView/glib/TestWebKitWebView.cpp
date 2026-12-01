@@ -2801,9 +2801,10 @@ static void testWebViewDOMParserMicrotasks(WebViewTest* test, gconstpointer)
         "        }"
         "        Promise.all(["
         "            check('text/html', '<body><gl-emoji>x</gl-emoji></body>'),"
+        "            check('text/html', '<body><script></script><gl-emoji>x</gl-emoji></body>'),"
         "            check('text/xml', '<root><gl-emoji>x</gl-emoji></root>')"
-        "        ]).then(([htmlOrder, xmlOrder]) => {"
-        "            window.webkit.messageHandlers.domParserMicrotasks.postMessage(JSON.stringify({ html: htmlOrder, xml: xmlOrder, events: events.join(',') }));"
+        "        ]).then(([htmlOrder, htmlScriptOrder, xmlOrder]) => {"
+        "            window.webkit.messageHandlers.domParserMicrotasks.postMessage(JSON.stringify({ html: htmlOrder, htmlScript: htmlScriptOrder, xml: xmlOrder, events: events.join(',') }));"
         "        });"
         "    }, 0);"
         "});"
@@ -2830,7 +2831,7 @@ static void testWebViewDOMParserMicrotasks(WebViewTest* test, gconstpointer)
 #endif
 
     g_assert_nonnull(data.result.get());
-    g_assert_cmpstr(data.result.get(), ==, "{\"html\":\"before,after,microtask\",\"xml\":\"before,after,microtask\",\"events\":\"DOMContentLoaded,load\"}");
+    g_assert_cmpstr(data.result.get(), ==, "{\"html\":\"before,after,microtask\",\"htmlScript\":\"before,after,microtask\",\"xml\":\"before,after,microtask\",\"events\":\"DOMContentLoaded,load\"}");
 }
 
 static void serverCallback(SoupServer* server, SoupServerMessage* message, const char* path, GHashTable*, gpointer)
