@@ -2801,7 +2801,8 @@ static void testWebViewDOMParserMicrotasks(WebViewTest* test, gconstpointer)
         "        }"
         "        Promise.all(["
         "            check('text/html', '<body><gl-emoji>x</gl-emoji></body>'),"
-        "            check('text/html', '<body><script></script><gl-emoji>x</gl-emoji></body>'),"
+        // Escape the inner closing tag so that it does not end this script element.
+        "            check('text/html', '<body><script><\\/script><gl-emoji>x</gl-emoji></body>'),"
         "            check('text/xml', '<root><gl-emoji>x</gl-emoji></root>')"
         "        ]).then(([htmlOrder, htmlScriptOrder, xmlOrder]) => {"
         "            window.webkit.messageHandlers.domParserMicrotasks.postMessage(JSON.stringify({ html: htmlOrder, htmlScript: htmlScriptOrder, xml: xmlOrder, events: events.join(',') }));"
